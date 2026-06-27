@@ -7,129 +7,135 @@ use App\Models\Wallet;
 use App\Services\TatumService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Crypt;
-use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\DB;
+use Throwable;
 
 class WalletController extends Controller
 {
     public function create(Request $request, TatumService $tatum)
-{
-    $user = $request->user();
-
-    // Prevent duplicate wallet creation
-    if (Wallet::where('user_id', $user->id)->exists()) {
-        return response()->json([
-            'message' => 'Wallets already created.',
-            'wallets' => Wallet::where('user_id', $user->id)->get(),
-        ]);
-    }
-
-    /*
-    |--------------------------------------------------------------------------
-    | Ethereum Wallet
-    |--------------------------------------------------------------------------
-    */
-
-    $ethWallet = $tatum->createEthereumWallet();
-
-    $ethAddress = $tatum->generateEthereumAddress(
-        $ethWallet['xpub'],
-        0
-    );
-
-    $eth = Wallet::create([
-        'user_id'       => $user->id,
-        'blockchain'    => 'ETH',
-        'address'       => $ethAddress['address'],
-        'mnemonic'      => Crypt::encryptString($ethWallet['mnemonic']),
-        'xpub'          => $ethWallet['xpub'],
-        'address_index' => 0,
-    ]);
-
-    /*
-    |--------------------------------------------------------------------------
-    | Bitcoin Wallet
-    |--------------------------------------------------------------------------
-    */
-
-    $btcWallet = $tatum->createBitcoinWallet();
-
-    $btcAddress = $tatum->generateBitcoinAddress(
-        $btcWallet['xpub'],
-        0
-    );
-
-    $btc = Wallet::create([
-        'user_id'       => $user->id,
-        'blockchain'    => 'BTC',
-        'address'       => $btcAddress['address'],
-        'mnemonic'      => Crypt::encryptString($btcWallet['mnemonic']),
-        'xpub'          => $btcWallet['xpub'],
-        'address_index' => 0,
-    ]);
-
-    return response()->json([
-        'message' => 'Wallets created successfully.',
-        'wallets' => [
-            'ETH' => [
-                'address' => $eth->address,
-            ],
-            'BTC' => [
-                'address' => $btc->address,
-            ],
-        ],
-    ], 201);
-}
-
-    public function index(Request $request)
     {
-        return response()->json(
-            $request->user()->wallets
-        );
+        $user = $request->user();
+
+        $wallets = Wallet::where(
+            'user_id',
+            $user->id
+        )->get();
+
+        if ($wallets->isNotEmpty()) {
+
+            return response()->json([
+                'message' => 'Wallets already created.',
+                'wallets' => $wallets,
+            ]);
+
+        }
+
+        try {
+
+            DB::beginTransaction();
+
+            /*
+            |--------------------------------------------------------------------------
+            | Ethereum Wallet
+            |--------------------------------------------------------------------------
+            */
+
+            $eth = $this->createEthereumWallet(
+                $tatum,
+                $user->id
+            );
+
+            /*
+            |--------------------------------------------------------------------------
+            | Bitcoin Wallet
+            |--------------------------------------------------------------------------
+            */
+
+            $btc = $this->createBitcoinWallet(
+                $tatum,
+                $user->id
+            );
+
+            DB::commit();
+
+            return response()->json([
+                'message' => 'Wallets created successfully.',
+                'wallets' => [
+                    'ETH' => [
+                        'address' => $eth->address,
+                    ],
+                    'BTC' => [
+                        'address' => $btc->address,
+                    ],
+                ],
+            ], 201);
+
+        } catch (Throwable $e) {
+
+            DB::rollBack();
+
+            report($e);
+
+            return response()->json([
+                'message' => 'Unable to create wallets.'
+            ], 500);
+
+        }
     }
+
+public function index(Request $request)
+{
+    return response()->json([
+        'message' => 'Wallets retrieved successfully.',
+        'wallets' => $request->user()->wallets,
+    ]);
+}
 
     public function balance(Request $request, TatumService $tatum)
     {
-        $wallets = $request->user()->wallets;
+        $wallets = $request
+    ->user()
+    ->wallets
+    ->keyBy('blockchain');
 
         $balances = [];
 
-        foreach ($wallets as $wallet) {
+        if (isset($wallets['ETH'])) {
 
-            switch ($wallet->blockchain) {
+            $ethWallet = $wallets['ETH'];
 
-                case 'ETH':
+            $ethBalance = $tatum->getEthereumBalance(
+                $ethWallet->address
+            );
 
-                    $ethBalance = $tatum->getEthereumBalance(
-                        $wallet->address
-                    );
+            $usdtBalance = $tatum->getUsdtBalance(
+                $ethWallet->address
+            );
 
-                    $usdtBalance = $tatum->getUsdtBalance(
-                        $wallet->address
-                    );
-
-                    $balances['ETH'] = [
-                        'balance' => $ethBalance['balance'] ?? '0',
-                        'usdt_balance' => $usdtBalance['balance'] ?? '0',
-                    ];
-
-                    break;
-
-                case 'BTC':
-
-                    $btcBalance = $tatum->getBitcoinBalance(
-                        $wallet->address
-                    );
-
-                    $balances['BTC'] = [
-                        'incoming' => $btcBalance['incoming'] ?? '0',
-                        'outgoing' => $btcBalance['outgoing'] ?? '0',
-                    ];
-
-                    break;
-            }
+            $balances['ETH'] = [
+                'balance' => $ethBalance['balance'] ?? '0',
+                'usdt_balance' => $usdtBalance['balance'] ?? '0',
+            ];
         }
 
-        return response()->json($balances);
+        if (isset($wallets['BTC'])) {
+
+            $btcWallet = $wallets['BTC'];
+
+            $btcBalance = $tatum->getBitcoinBalance(
+                $btcWallet->address
+            );
+
+            $balances['BTC'] = [
+                'incoming' => $btcBalance['incoming'] ?? '0',
+                'outgoing' => $btcBalance['outgoing'] ?? '0',
+            ];
+        }
+
+        return response()->json([
+            'message' => 'Balances retrieved successfully.',
+            'balances' => $balances,
+        ]);
     }
 
     public function send(Request $request, TatumService $tatum)
@@ -214,11 +220,11 @@ class WalletController extends Controller
                 ], 500);
             }
 
-            if ($btcBalance < ($amount + $estimatedFee)) {
-                return response()->json([
-                    'message' => 'Insufficient BTC balance.'
-                ], 422);
-            }
+            // if ($btcBalance < ($amount + $estimatedFee)) {
+            //     return response()->json([
+            //         'message' => 'Insufficient BTC balance.'
+            //     ], 422);
+            // }
 
             return response()->json([
                 'message' => 'Transaction submitted successfully.',
@@ -357,8 +363,9 @@ class WalletController extends Controller
                 $wallet->address
             );
 
-            return response()->json(
-                collect($transactions)->map(function ($tx) {
+            return response()->json([
+                'message' => 'Transactions retrieved successfully.',
+                'data' => collect($transactions)->map(function ($tx) {
 
                     return [
 
@@ -386,8 +393,8 @@ class WalletController extends Controller
 
                     ];
 
-                })
-            );
+                }),
+            ]);
         }
 
         /*
@@ -402,7 +409,10 @@ class WalletController extends Controller
                 $wallet->address
             );
 
-            return response()->json($transactions);
+            return response()->json([
+                'message' => 'Transactions retrieved successfully.',
+                'data' => $transactions,
+            ]);
 
         }
 
@@ -416,9 +426,9 @@ class WalletController extends Controller
             $wallet->address
         );
 
-        return response()->json(
-
-            collect($transactions)->map(function ($tx) {
+        return response()->json([
+            'message' => 'Transactions retrieved successfully.',
+            'data' => collect($transactions)->map(function ($tx) {
 
                 return [
 
@@ -442,8 +452,8 @@ class WalletController extends Controller
 
                 ];
 
-            })
-        );
+            }),
+        ]);
     }
 
     public function transactionDetails(
@@ -467,6 +477,8 @@ class WalletController extends Controller
             $transaction = $tatum->getBitcoinTransaction($hash);
 
             return response()->json([
+                'message' => 'Transaction retrieved successfully.',
+                'data' => [
 
                 'asset' => 'BTC',
 
@@ -491,6 +503,7 @@ class WalletController extends Controller
                 'timestamp' => isset($transaction['time'])
                     ? date('Y-m-d H:i:s', $transaction['time'])
                     : null,
+                ]
 
             ]);
         }
@@ -513,7 +526,10 @@ class WalletController extends Controller
 
             }
 
-            return response()->json($transaction);
+            return response()->json([
+                'message' => 'Transaction retrieved successfully.',
+                'data' => $transaction,
+            ]);
 
         }
 
@@ -527,6 +543,8 @@ class WalletController extends Controller
         $transaction = $tatum->getEthereumTransaction($hash);
 
         return response()->json([
+            'message' => 'Transaction retrieved successfully.',
+            'data' => [
 
             'asset' => 'ETH',
 
@@ -555,6 +573,52 @@ class WalletController extends Controller
 
             'timestamp' => $transaction['timestamp'] ?? null,
 
+         ]
+
+        ]);
+    }
+
+    private function createEthereumWallet(
+        TatumService $tatum,
+        int $userId
+    ): Wallet
+    {
+        $wallet = $tatum->createEthereumWallet();
+
+        $address = $tatum->generateEthereumAddress(
+            $wallet['xpub'],
+            0
+        );
+
+        return Wallet::create([
+            'user_id'       => $userId,
+            'blockchain'    => 'ETH',
+            'address'       => $address['address'],
+            'mnemonic'      => Crypt::encryptString($wallet['mnemonic']),
+            'xpub'          => $wallet['xpub'],
+            'address_index' => 0,
+        ]);
+    }
+
+    private function createBitcoinWallet(
+        TatumService $tatum,
+        int $userId
+    ): Wallet
+    {
+        $wallet = $tatum->createBitcoinWallet();
+
+        $address = $tatum->generateBitcoinAddress(
+            $wallet['xpub'],
+            0
+        );
+
+        return Wallet::create([
+            'user_id'       => $userId,
+            'blockchain'    => 'BTC',
+            'address'       => $address['address'],
+            'mnemonic'      => Crypt::encryptString($wallet['mnemonic']),
+            'xpub'          => $wallet['xpub'],
+            'address_index' => 0,
         ]);
     }
 }

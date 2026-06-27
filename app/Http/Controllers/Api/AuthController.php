@@ -8,6 +8,8 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\ValidationException;
+use Illuminate\Support\Facades\DB;
+use Throwable;
 
 class AuthController extends Controller
 {
@@ -19,19 +21,39 @@ class AuthController extends Controller
             'password' => ['required', 'confirmed', 'min:8'],
         ]);
 
-        $user = User::create([
-            'name' => $validated['name'],
-            'email' => $validated['email'],
-            'password' => Hash::make($validated['password']),
-        ]);
+        try {
 
-        $token = $user->createToken('auth_token')->plainTextToken;
+            DB::beginTransaction();
 
-        return response()->json([
-            'message' => 'User registered successfully',
-            'token' => $token,
-            'user' => $user,
-        ], 201);
+            $user = User::create([
+                'name' => $validated['name'],
+                'email' => $validated['email'],
+                'password' => Hash::make($validated['password']),
+            ]);
+
+            $token = $user->createToken(
+                'auth_token'
+            )->plainTextToken;
+
+            DB::commit();
+
+            return response()->json([
+                'message' => 'User registered successfully',
+                'token' => $token,
+                'user' => $user,
+            ], 201);
+
+        } catch (Throwable $e) {
+
+            DB::rollBack();
+
+            report($e);
+
+            return response()->json([
+                'message' => 'Registration failed.'
+            ], 500);
+
+        }
     }
 
     public function login(Request $request)
@@ -41,29 +63,63 @@ class AuthController extends Controller
             'password' => ['required'],
         ]);
 
-        if (! Auth::attempt($validated)) {
+        if (!Auth::attempt($validated)) {
+
             throw ValidationException::withMessages([
                 'email' => ['Invalid credentials.'],
             ]);
+
         }
 
-        $user = User::where('email', $validated['email'])->first();
+        try {
 
-        $token = $user->createToken('auth_token')->plainTextToken;
+            $user = User::where(
+                'email',
+                $validated['email']
+            )->first();
 
-        return response()->json([
-            'message' => 'Login successful',
-            'token' => $token,
-            'user' => $user,
-        ]);
+            $token = $user->createToken(
+                'auth_token'
+            )->plainTextToken;
+
+            return response()->json([
+                'message' => 'Login successful',
+                'token' => $token,
+                'user' => $user,
+            ]);
+
+        } catch (Throwable $e) {
+
+            report($e);
+
+            return response()->json([
+                'message' => 'Login failed.'
+            ], 500);
+
+        }
     }
 
     public function logout(Request $request)
     {
-        $request->user()->currentAccessToken()->delete();
+        try {
 
-        return response()->json([
-            'message' => 'Logout successful',
-        ]);
+            $request
+                ->user()
+                ->currentAccessToken()
+                ->delete();
+
+            return response()->json([
+                'message' => 'Logout successful',
+            ]);
+
+        } catch (Throwable $e) {
+
+            report($e);
+
+            return response()->json([
+                'message' => 'Logout failed.'
+            ], 500);
+
+        }
     }
 }
